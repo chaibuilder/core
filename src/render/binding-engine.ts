@@ -1,5 +1,5 @@
 import { isArray } from "lodash-es";
-import xss, { FilterXSS, type IWhiteList } from "xss";
+import xss, { FilterXSS, type ICSSFilter, type IWhiteList, type SafeAttrValueHandler } from "xss";
 import { warnPipeEvaluation } from "~/registry/pipes";
 import {
   type BindingEvaluationResult,
@@ -9,11 +9,20 @@ import {
   resolveRepeaterBindingPath,
   validateBindingPath,
 } from "~/render/binding-pipes";
+import { isSafeUrl, resolveRawHtmlBindings, sanitizeStyleAttributeValue } from "~/render/raw-html-binding";
 
-// `xss` attaches getDefaultWhiteList to its CJS export inside a loop, so it is invisible to
-// Node's named-export detection for CJS and cannot be imported by name under ESM. The default
-// export carries it at runtime but is typed as the bare filter function, hence the cast.
-const { getDefaultWhiteList } = xss as unknown as { getDefaultWhiteList: () => IWhiteList };
+// `xss` attaches getDefaultWhiteList/cssFilter/safeAttrValue to its CJS export inside a loop, so
+// they are invisible to Node's named-export detection for CJS and cannot be imported by name under
+// ESM. The default export carries them at runtime but is typed as the bare filter function, hence the cast.
+const {
+  getDefaultWhiteList,
+  cssFilter: defaultCssFilter,
+  safeAttrValue: defaultSafeAttrValue,
+} = xss as unknown as {
+  getDefaultWhiteList: () => IWhiteList;
+  cssFilter: ICSSFilter;
+  safeAttrValue: SafeAttrValueHandler;
+};
 
 const BINDING_REGEX = /\{\{(.*?)\}\}/g;
 // Every block prop the web-blocks render through dangerouslySetInnerHTML: RichText/Heading/… `content`,
@@ -85,7 +94,19 @@ const buildRawWhiteList = (): IWhiteList => {
 // Non-whitelisted tags are escaped (not stripped) by default, which is right for a stray
 // `<b>` but leaks the entire body of a bound `<style>`/`<script>` into the page as visible
 // text. Strip those two bodies outright: their content is never renderable safely anyway.
-const rawValueSanitizer = new FilterXSS({ whiteList: buildRawWhiteList(), stripIgnoreTagBody: ["style", "script"] });
+const rawValueSanitizer = new FilterXSS({
+  whiteList: buildRawWhiteList(),
+  stripIgnoreTagBody: ["style", "script"],
+  safeAttrValue: (tag, name, value, cssFilter) => {
+    if ((name === "href" || name === "src") && !isSafeUrl(value)) {
+      return "";
+    }
+    if (name === "style") {
+      return sanitizeStyleAttributeValue(value, cssFilter);
+    }
+    return defaultSafeAttrValue(tag, name, value, cssFilter);
+  },
+});
 
 export const sanitizeRawBindingValue = (html: string): string => rawValueSanitizer.process(html);
 
@@ -203,11 +224,12 @@ export const resolveStringBinding = (
   }
 
   if (shouldRenderRaw) {
-    // Render each binding individually and sanitize its resolved value so attacker-influenced
-    // data cannot inject markup/handlers. The author's own static HTML is left untouched.
-    BINDING_REGEX.lastIndex = 0;
-    return value.replace(BINDING_REGEX, (match) =>
-      sanitizeRawBindingValue(
+    // Interpolate each binding according to its HTML context (text, attribute, URL, style,
+    // comment, script/style/RCDATA rawtext) so attacker-influenced data cannot break out of
+    // attributes or inject executable schemes/handlers, while leaving static markup untouched.
+    return resolveRawHtmlBindings(
+      value,
+      (match) =>
         renderBinding(match, data, index, repeaterKey, {
           renderRaw: true,
           locale,
@@ -215,7 +237,8 @@ export const resolveStringBinding = (
           itemKey,
           resolvedBindings,
         }),
-      ),
+      sanitizeRawBindingValue,
+      defaultCssFilter,
     );
   }
 
